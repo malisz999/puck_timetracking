@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Google OAuth secrets and personal time data
+credentials.json
+token.json
+timelog.txt
