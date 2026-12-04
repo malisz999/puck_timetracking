@@ -14,8 +14,13 @@ Each finished activity goes to a plain-text time log and to Google Calendar.
 | work / break | 3x | log what is running and stop registering | red for 1 s, then off |
 
 An activity with no name is logged as `work`. Breaks go only to the text log: they leave
-an empty gap in the calendar. One press during a break does nothing. A short blue flash
-means the Puck is not connected to the Mac app, so the press was not registered.
+an empty gap in the calendar. One press during a break does nothing.
+
+**Blue means the Mac app is not connected.** The Puck then adds a blue flash to each heartbeat,
+and a short blue flash to each press. Presses still count: the Puck switches its light at once,
+keeps each press, and sends it when the app is back, with the time it was made. So you can take
+the Puck away from the Mac, or close the laptop, and the log still gets the right times. The
+Puck holds up to 50 presses this way.
 
 Presses less than 0.4 s apart count as one gesture.
 
@@ -103,10 +108,17 @@ press Enter alone for `work`. As you type, the rest of the newest matching name 
 and **Tab** fills it in. The prompt shows what is running: `idle >`, `break >`, or the activity
 name. Typing a new name while an activity runs renames that activity. You can also type `:1`,
 `:2` or `:3` at any time to act like button presses.
-Ctrl+C logs the running activity and quits.
 
-If the Bluetooth link drops, the clock keeps running on the Mac. The app reconnects by
-itself and sets the Puck's light back to the current mode.
+**Ctrl+C quits the app but not the tracking.** What is running is saved in
+`~/.puck-timeregister/state.json`, and the next start resumes it from its original start time.
+This also covers a crash or a restart of the Mac. To stop tracking, press the Puck 3x or type
+`:3`. Only one copy of the app runs at a time.
+
+**Reconnecting:** the app pings the Puck every 10 s. If the Puck stops answering, the app
+drops the connection and reconnects. If the Puck hears no ping for 40 s, for example while the
+laptop is closed, it drops the connection itself, so the Mac can find it again. After
+reconnecting, the Puck sends the presses it kept, and the app sets the Puck's light to the
+current mode. Connection details go to `~/.puck-timeregister/puck.log`.
 
 `PUCK_TIMEREGISTER_HOME` sets a different folder in place of `~/.puck-timeregister`.
 

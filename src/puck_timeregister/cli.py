@@ -5,18 +5,24 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import logging
 import os
 import re
 import shutil
 import signal
 import sys
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from puck_timeregister.gcal import DEFAULT_CALENDAR, CalendarNotConfigured, GoogleCalendar
 from puck_timeregister.state import DEFAULT_ACTIVITY_NAME, Entry, Kind, Mode, Outcome, Tracker
-from puck_timeregister.timelog import TimeLog
+from puck_timeregister.store import AlreadyRunning, StateFile, single_instance
+from puck_timeregister.timelog import TimeLog, format_duration
+
+log = logging.getLogger("puck_timeregister")
 
 HOME = Path(os.environ.get("PUCK_TIMEREGISTER_HOME", Path.home() / ".puck-timeregister"))
 PUCK_CODE = Path(__file__).resolve().parents[2] / "puck" / "timeregister.js"
@@ -73,8 +79,19 @@ class Console:
 
 
 class App:
-    def __init__(self, timelog: TimeLog, calendar: GoogleCalendar | None, device_prefix: str | None) -> None:
-        self.tracker = Tracker()
+    def __init__(
+        self,
+        timelog: TimeLog,
+        calendar: GoogleCalendar | None,
+        device_prefix: str | None,
+        state: StateFile,
+    ) -> None:
+        self.state = state
+        saved = state.load()
+        self.tracker = Tracker.restore(saved.get("tracker", {}))
+        # Puck gesture ids already applied: the Puck re-sends until it hears an ack, so a
+        # gesture can arrive twice (also across app restarts).
+        self.applied: deque[int] = deque(saved.get("applied", []), maxlen=200)
         self.console = Console()
         self.timelog = timelog
         self.calendar = calendar
@@ -86,8 +103,12 @@ class App:
         self._stdin_buffer = ""
         self.keyboard = False
         self.terminal = None  # interactive prompt, when stdin is a terminal
-        self.awaiting_name = False  # a new activity started and has no name yet
+        # a new activity started and has no name yet (also true for a resumed unnamed one)
+        self.awaiting_name = self.tracker.mode is Mode.WORK and self.tracker.current_title == DEFAULT_ACTIVITY_NAME
         self.recent: list[str] = []  # recent activity names, newest first
+
+    def _save(self) -> None:
+        self.state.save({"tracker": self.tracker.snapshot(), "applied": list(self.applied)})
 
     # ---- lifecycle -------------------------------------------------------
 
@@ -150,27 +171,44 @@ class App:
         if self.device_prefix is not None:
             from puck_timeregister.ble import PuckLink
 
+            def post(kind: str):
+                return lambda *value: loop.call_soon_threadsafe(self.events.put_nowait, (kind, value))
+
             self.puck = PuckLink(
                 self.device_prefix,
-                on_gesture=lambda n: loop.call_soon_threadsafe(self.events.put_nowait, ("gesture", n)),
-                on_status=lambda msg: loop.call_soon_threadsafe(self.events.put_nowait, ("status", msg)),
-                current_mode=self._puck_mode,
+                on_gesture=post("gesture"),
+                on_status=post("status"),
+                on_synced=post("synced"),
             )
             puck_task = asyncio.create_task(self.puck.run())
             self.console.say(f"Looking for a Puck named '{self.device_prefix}*'...")
 
-        self.console.say("Press the Puck button 3x to start. Type :1 :2 :3 to simulate presses, Ctrl+C to quit.")
+        if self.tracker.mode is not Mode.IDLE:
+            since = self.tracker.since
+            self.console.say(
+                f"Resumed {self.tracker.mode.value.upper()} '{self.tracker.current_title}', "
+                f"running since {since:%Y-%m-%d %H:%M:%S} ({format_duration(now() - since)})"
+            )
+            if self.awaiting_name and self.keyboard:
+                self._ask_name()
+        self.console.say(
+            "Press the Puck button 3x to start or stop. Type :1 :2 :3 to simulate presses. "
+            "Ctrl+C quits the app; tracking goes on and resumes when you start it again."
+        )
 
         while True:
             kind, value = await self.events.get()
             if kind == "quit":
                 break
             if kind == "gesture":
-                self._on_gesture(int(value))
+                gesture_id, clicks, age = value
+                self._on_gesture(clicks, now() - timedelta(seconds=age), gesture_id)
             elif kind == "line":
                 self._on_line(str(value))
             elif kind == "status":
-                self.console.say(str(value))
+                self.console.say(str(value[0]))
+            elif kind == "synced":
+                self._send_to_puck(self._puck_mode())  # after the kept gestures are applied
             if self.terminal is not None:
                 self.terminal.refresh()  # the prompt text follows the mode
 
@@ -178,7 +216,12 @@ class App:
 
     async def _shutdown(self, puck_task: asyncio.Task | None) -> None:
         self.console.close_prompt()
-        self._apply(self.tracker.stop(now()), clicks=0)
+        self._save()
+        if self.tracker.mode is not Mode.IDLE:
+            self.console.say(
+                f"Quit. Still tracking '{self.tracker.current_title}' since {self.tracker.since:%H:%M:%S}: "
+                "start the app again to go on, or press the Puck 3x to stop."
+            )
         if self._tasks:
             self.console.say("Finishing calendar updates...")
             await asyncio.wait(self._tasks, timeout=20)
@@ -223,6 +266,7 @@ class App:
                 return  # a stray Enter keeps the name already given
             self.tracker.set_name(line)
             self.awaiting_name = False
+            self._save()
             self.console.say(f"Activity: {self.tracker.current_title}")
         elif line.strip():
             if self.tracker.mode is Mode.BREAK:
@@ -230,8 +274,20 @@ class App:
             else:
                 self.console.say("Not registering: press 3x to start.")
 
-    def _on_gesture(self, clicks: int) -> None:
-        self._apply(self.tracker.gesture(clicks, now()), clicks)
+    def _on_gesture(self, clicks: int, when: datetime | None = None, gesture_id: int | None = None) -> None:
+        """Apply a gesture: from the Puck (with its id, maybe pressed a while ago) or typed."""
+        if gesture_id is not None and gesture_id in self.applied:
+            log.info("gesture %d again: already applied", gesture_id)
+        else:
+            when = when or now()
+            if (now() - when).total_seconds() > 3:
+                self.console.say(f"{clicks}x press made at {when:%H:%M:%S} while the Puck was away")
+            self._apply(self.tracker.gesture(clicks, when), clicks)
+            if gesture_id is not None:
+                self.applied.append(gesture_id)
+        self._save()  # before the ack: if we crash in between, the Puck re-sends
+        if gesture_id is not None and self.puck is not None:
+            self._spawn(self.puck.ack(gesture_id))
 
     # ---- effects ---------------------------------------------------------
 
@@ -309,12 +365,30 @@ def _calendar(args: argparse.Namespace) -> GoogleCalendar:
     return GoogleCalendar(HOME / "credentials.json", HOME / "token.json", args.calendar)
 
 
+def _log_to_file(path: Path) -> None:
+    """Connection details go to a file (not the screen), to look into problems afterwards."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(path, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    root = logging.getLogger("puck_timeregister")
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+
+
 def cmd_run(args: argparse.Namespace) -> None:
-    calendar = None if args.no_calendar else _calendar(args)
-    log = TimeLog(Path(args.log).expanduser())
-    print(f"Time log: {log.path}")
-    app = App(log, calendar, device_prefix=None if args.no_puck else args.device)
-    asyncio.run(app.run())
+    try:
+        lock = single_instance(HOME / "app.lock")
+    except AlreadyRunning:
+        sys.exit("The time register is already running in another terminal.")
+    with lock:
+        _log_to_file(HOME / "puck.log")
+        calendar = None if args.no_calendar else _calendar(args)
+        timelog = TimeLog(Path(args.log).expanduser())
+        print(f"Time log: {timelog.path}")
+        log.info("app start")
+        app = App(timelog, calendar, None if args.no_puck else args.device, StateFile(HOME / "state.json"))
+        asyncio.run(app.run())
+        log.info("app quit")
 
 
 def cmd_auth(args: argparse.Namespace) -> None:

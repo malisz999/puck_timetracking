@@ -61,7 +61,31 @@ class Tracker:
         self._start: datetime | None = None
         self._name: str | None = None
 
+    def snapshot(self) -> dict:
+        """What is running, as plain data, to save and resume after an app restart."""
+        return {
+            "mode": self.mode.value,
+            "start": self._start.isoformat() if self._start else None,
+            "name": self._name,
+        }
+
+    @classmethod
+    def restore(cls, data: dict) -> Tracker:
+        tracker = cls()
+        mode = Mode(data.get("mode", "idle"))
+        if mode is not Mode.IDLE and data.get("start"):
+            tracker.mode = mode
+            tracker._start = datetime.fromisoformat(data["start"])
+            tracker._name = data.get("name")
+        return tracker
+
+    @property
+    def since(self) -> datetime | None:
+        return self._start
+
     def gesture(self, clicks: int, now: datetime) -> Outcome:
+        if self._start is not None and now < self._start:
+            now = self._start  # a late-reported press can't end something before it began
         if self.mode is Mode.IDLE:
             if clicks == 3:
                 self._begin(Mode.WORK, now)
@@ -93,6 +117,8 @@ class Tracker:
         """Stop registering, logging whatever is in progress."""
         if self.mode is Mode.IDLE:
             return Outcome()
+        if now < self._start:
+            now = self._start
         done = self._finish(now)
         self.mode = Mode.IDLE
         self._start = None
